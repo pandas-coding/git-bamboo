@@ -277,6 +277,27 @@ fn graph_filter_refs_scope_normalizes_and_validates() {
 }
 
 #[test]
+fn graph_filter_refs_rejects_a_huge_list_without_quadratic_work() {
+    // The parse layer runs inline on the async request path and a request
+    // body may be 16 MiB, so dedup must stay linear even far above the
+    // 64-entry cap: a quadratic scan blocks request handling for tens of
+    // seconds at this size before the cap ever rejects the list.
+    let names: Vec<String> = (0..100_000).map(|i| format!("refs/heads/b{i}")).collect();
+    let start = std::time::Instant::now();
+    let err = resolve_filter(Some(GraphFilter {
+        refs: Some(names),
+        ..Default::default()
+    }))
+    .unwrap_err();
+    let elapsed = start.elapsed();
+    assert_eq!(err.code, BambooError::INVALID_ARGUMENT);
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "refs dedup took {elapsed:?} — it must not be quadratic"
+    );
+}
+
+#[test]
 fn resolve_filter_is_the_parse_layer_in_one_step() {
     use bamboo_protocol::BambooError;
 

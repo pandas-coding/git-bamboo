@@ -24,6 +24,11 @@ import { formatTime, shortSha } from './util.js';
   /** Right padding inside the lane area after the last lane's column. */
   const GRAPH_RIGHT_PAD = 14;
 
+  /** Branch-scope cap, mirrored from the engine's `MAX_FILTER_REFS`. The
+   *  engine REJECTS a longer list (it does not truncate), so the UI must
+   *  never send one — a rejected filter would leave the graph unscoped. */
+  const MAX_FILTER_REFS = 64;
+
   /** dataset.commitId sentinel that forces fillRow to re-run (see
    *  refillRows): never equal to a real commit id or to '' (skeleton). */
   const REFILL_SENTINEL = '\u0000';
@@ -341,8 +346,17 @@ import { formatTime, shortSha } from './util.js';
     sendFilter(null);
   });
 
-  /** Replace the branch scope (null/empty = all branches). */
+  /** Replace the branch scope (null/empty = all branches). Names are full
+   *  ref paths (see refPath). Over-cap lists are refused here rather than
+   *  sent: the host drops them silently, which would leave the toolbar
+   *  showing a scope the graph never applied. */
   function sendRefs(names) {
+    if (names && names.length > MAX_FILTER_REFS) {
+      showBranchLimit();
+      return;
+    }
+    branchLimit.hidden = true;
+    branchMenuLimit.hidden = true;
     const base = filter ?? { author: null, message: null, path: null, refs: null };
     sendFilter({ ...base, refs: names && names.length ? names : null });
   }
@@ -385,10 +399,11 @@ import { formatTime, shortSha } from './util.js';
     }
     // One chip per selected branch: the scope is a union, and each branch
     // drops out individually.
-    for (const name of refs) {
+    for (const path of refs) {
+      const name = refDisplayName(path);
       filterChips.appendChild(
-        filterChip(`branch ${name}`, `branch: ${name}`, `Remove ${name} from the branch scope`, () => {
-          sendRefs(((filter && filter.refs) || []).filter((ref) => ref !== name));
+        filterChip(`branch ${name}`, `branch: ${path}`, `Remove ${name} from the branch scope`, () => {
+          sendRefs(((filter && filter.refs) || []).filter((ref) => ref !== path));
         }),
       );
     }
@@ -509,18 +524,51 @@ import { formatTime, shortSha } from './util.js';
   const branchSearch = document.getElementById('branch-search');
   const branchList = document.getElementById('branch-list');
   const branchAll = document.getElementById('branch-all');
+  const branchLimit = document.getElementById('branch-limit');
+  const branchMenuLimit = document.getElementById('branch-menu-limit');
 
   /** Selectable branches (local + remote-tracking) from the latest refs
-   *  push — the dropdown's option space. */
+   *  push — the dropdown's option space. `path` is the selection identity;
+   *  `name` is display-only. */
   let branchRefs = [];
+
+  /** Full ref path of a selectable branch — its identity in the filter and
+   *  on the wire. getRefs reports bare names, so a local `origin/x`
+   *  (refs/heads/origin/x) and a remote `origin/x` (refs/remotes/origin/x)
+   *  display identically: the bare name would collapse their checkboxes
+   *  and resolve to the local tip, making a remote-only scope inexpressible. */
+  function refPath(ref) {
+    return `${ref.kind === 'branch' ? 'refs/heads/' : 'refs/remotes/'}${ref.name}`;
+  }
+
+  /** Display name of a scope entry (a full ref path, or a bare name from an
+   *  older surface — both display the same). */
+  function refDisplayName(path) {
+    return path.replace(/^refs\/(?:heads|remotes)\//, '');
+  }
+
+  /** The cap notice lives in the filter row, so it is visible whether or
+   *  not the dropdown is open. Cleared by the next accepted scope change. */
+  function showBranchLimit() {
+    branchLimit.textContent = `At most ${MAX_FILTER_REFS} branches`;
+    branchLimit.title = `A branch scope is limited to ${MAX_FILTER_REFS} branches — remove one first`;
+    branchLimit.hidden = false;
+    branchMenuLimit.textContent = `At most ${MAX_FILTER_REFS} branches — remove one first`;
+    branchMenuLimit.hidden = false;
+    // Restart the flash so every repeated refusal is visibly acknowledged.
+    branchMenuLimit.classList.remove('flash');
+    void branchMenuLimit.offsetWidth;
+    branchMenuLimit.classList.add('flash');
+  }
 
   /** Button label: the single selected branch, a count, or "All branches". */
   function updateBranchFilterLabel() {
     const refs = (filter && filter.refs) || [];
+    const names = refs.map(refDisplayName);
     branchFilterLabel.textContent =
-      refs.length === 0 ? 'All branches' : refs.length === 1 ? refs[0] : `${refs.length} branches`;
+      refs.length === 0 ? 'All branches' : refs.length === 1 ? names[0] : `${refs.length} branches`;
     branchFilterBtn.title = refs.length
-      ? `Showing commits reachable from: ${refs.join(', ')}`
+      ? `Showing commits reachable from: ${names.join(', ')}`
       : 'Show only commits reachable from the selected branches';
     // Sync in place rather than rebuilding: a rebuild would drop the
     // keyboard focus from the checkbox the user just toggled.
@@ -560,14 +608,21 @@ import { formatTime, shortSha } from './util.js';
       item.className = ref.kind === 'branch' ? 'branch-item' : 'branch-item remote';
       const box = document.createElement('input');
       box.type = 'checkbox';
-      box.dataset.name = ref.name;
-      box.checked = selected.includes(ref.name);
+      box.dataset.name = ref.path;
+      box.checked = selected.includes(ref.path);
       box.addEventListener('change', () => {
         const current = (filter && filter.refs) || [];
+        // Refuse the selection that would exceed the cap: the engine
+        // rejects the whole list, so sending it would apply nothing.
+        if (box.checked && current.length >= MAX_FILTER_REFS) {
+          box.checked = false;
+          showBranchLimit();
+          return;
+        }
         sendRefs(
           box.checked
-            ? [...current, ref.name]
-            : current.filter((name) => name !== ref.name),
+            ? [...current, ref.path]
+            : current.filter((path) => path !== ref.path),
         );
       });
       const name = document.createElement('span');
@@ -583,12 +638,36 @@ import { formatTime, shortSha } from './util.js';
   function setBranchMenuOpen(open) {
     branchMenu.hidden = !open;
     branchFilterBtn.setAttribute('aria-expanded', String(open));
+    branchMenu.style.left = '';
     if (open) {
       branchSearch.value = '';
+      branchMenuLimit.hidden = true;
       renderBranchList();
+      clampBranchMenu();
       branchSearch.focus();
     }
   }
+
+  /** Keep the overlay inside the container. The button is the filter row's
+   *  trailing item, so a left-anchored menu would hang past the right edge
+   *  and #container's overflow:hidden clips it with no scroll escape. Shift
+   *  left only as far as the button's own offset allows, so the narrow
+   *  (wrapped-row) layout never clips the other edge instead. */
+  function clampBranchMenu() {
+    const bounds = document.getElementById('container').getBoundingClientRect();
+    const menu = branchMenu.getBoundingClientRect();
+    const overflow = menu.right - bounds.right;
+    if (overflow <= 0) return;
+    const slack = Math.max(0, menu.left - bounds.left);
+    branchMenu.style.left = `${-Math.min(overflow, slack)}px`;
+  }
+
+  // A sidebar drag re-creates the overflow while the menu is open.
+  window.addEventListener('resize', () => {
+    if (branchMenu.hidden) return;
+    branchMenu.style.left = '';
+    clampBranchMenu();
+  });
 
   branchFilterBtn.addEventListener('click', () => setBranchMenuOpen(branchMenu.hidden));
   branchSearch.addEventListener('input', renderBranchList);
@@ -688,10 +767,16 @@ import { formatTime, shortSha } from './util.js';
   });
 
   /** Branch names (local + remote-tracking) whose tip is this commit —
-   *  what "Switch to This Branch" acts on. Tags are not branches. */
+   *  what "Switch to This Branch" acts on. Tags are not branches, and a
+   *  remote HEAD symref (`origin/HEAD`) is not a branch either: git refuses
+   *  to check it out, so it must never reach the switch command. */
   function branchNamesAt(id) {
     return (branchTips.get(id) || [])
-      .filter((ref) => ref.kind === 'branch' || ref.kind === 'remote_branch')
+      .filter(
+        (ref) =>
+          (ref.kind === 'branch' || ref.kind === 'remote_branch') &&
+          !(ref.kind === 'remote_branch' && ref.name.endsWith('/HEAD')),
+      )
       .map((ref) => ref.name);
   }
 
@@ -1209,7 +1294,7 @@ import { formatTime, shortSha } from './util.js';
       if (list) list.push({ name: ref.name, kind: ref.kind });
       else branchTips.set(ref.target, [{ name: ref.name, kind: ref.kind }]);
       if (ref.kind === 'branch' || ref.kind === 'remote_branch') {
-        selectable.push({ name: ref.name, kind: ref.kind });
+        selectable.push({ name: ref.name, kind: ref.kind, path: refPath(ref) });
       }
     }
     // Local branches first, then remote-tracking ones, each alphabetical.
@@ -1219,7 +1304,7 @@ import { formatTime, shortSha } from './util.js';
     // A selected branch can be deleted outside the graph: drop it from the
     // scope instead of silently showing an empty graph forever.
     const selected = (filter && filter.refs) || [];
-    const alive = selected.filter((name) => branchRefs.some((ref) => ref.name === name));
+    const alive = selected.filter((path) => branchRefs.some((ref) => ref.path === path));
     if (alive.length !== selected.length) sendRefs(alive);
     else updateBranchFilterLabel();
     if (!branchMenu.hidden) renderBranchList(); // the option space moved

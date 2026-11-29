@@ -29,6 +29,8 @@ const els = {
   committerLine: document.getElementById('committer-line'),
   committerName: document.getElementById('committer-name'),
   committerTime: document.getElementById('committer-time'),
+  hashLine: document.getElementById('hash-line'),
+  commitHash: document.getElementById('commit-hash'),
   message: document.getElementById('message'),
   filesSection: document.getElementById('files-section'),
   filesCount: document.getElementById('files-count'),
@@ -66,6 +68,9 @@ function render(detail) {
     els.committerLine.title = `${committerName} <${detail.committer_email}>`;
   }
 
+  els.commitHash.textContent = detail.id;
+  els.hashLine.hidden = false;
+
   // Full multi-line commit message.
   els.message.textContent = detail.message;
 
@@ -89,6 +94,8 @@ function renderLoading() {
   els.committerName.textContent = '';
   els.committerTime.textContent = '';
   els.committerLine.title = '';
+  els.commitHash.textContent = '';
+  els.hashLine.hidden = true;
   els.message.textContent = '';
   els.filesSection.style.display = 'none';
   els.rows.replaceChildren();
@@ -97,6 +104,8 @@ function renderLoading() {
 }
 
 function renderError() {
+  els.commitHash.textContent = '';
+  els.hashLine.hidden = true;
   els.message.textContent = '';
   els.filesSection.style.display = 'none';
   els.rows.replaceChildren();

@@ -82,6 +82,22 @@
       font-weight: 400;
       font-size: 11px;
     }
+    /* Full commit hash; user-select:all lets one click select the whole
+       sha for copying. */
+    #hash-line {
+      padding: 6px 12px 0;
+      flex-shrink: 0;
+    }
+    #hash-line[hidden] {
+      display: none;
+    }
+    #commit-hash {
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 11px;
+      color: var(--vscode-descriptionForeground);
+      user-select: all;
+      overflow-wrap: anywhere;
+    }
     /* Full commit message */
     #message {
       padding: 8px 12px;
@@ -256,6 +272,7 @@
       </div>
     </div>
   </div>
+  <div id="hash-line" hidden><span id="commit-hash"></span></div>
   <div id="message"></div>
   <div id="files-section">
     <div class="section-header">

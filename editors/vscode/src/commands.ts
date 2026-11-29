@@ -66,7 +66,9 @@ export async function switchBranch(client: EngineClient): Promise<void> {
     .map((ref) => ref.name)
     .sort((a, b) => (a === current ? -1 : b === current ? 1 : a.localeCompare(b)));
   const remotes = refs
-    .filter((ref) => ref.kind === 'remote_branch')
+    // A remote HEAD symref (`origin/HEAD`) is not a branch: git refuses to
+    // check it out, so offering it only produces a fatal error.
+    .filter((ref) => ref.kind === 'remote_branch' && !ref.name.endsWith('/HEAD'))
     .map((ref) => ref.name)
     .sort((a, b) => a.localeCompare(b));
 
@@ -143,10 +145,19 @@ export async function createBranch(client: EngineClient): Promise<string | undef
   });
   if (!name) return undefined;
   // Optional base: HEAD by default, cancel keeps base unspecified (engine uses HEAD).
+  // The switcher reaches this flow from a `void` caller, so a refs failure
+  // must surface here — an escaping rejection would kill the flow silently.
+  let branches: Ref[];
+  try {
+    branches = await client.request<Ref[]>('getRefs', {});
+  } catch (err) {
+    vscode.window.showErrorMessage(`Git Bamboo: could not read branches — ${errorMessage(err)}`);
+    return undefined;
+  }
   const picked = await vscode.window.showQuickPick<BranchPickItem>(
     [
       { label: 'HEAD', description: 'current commit', branchName: 'HEAD' },
-      ...(await client.request<Ref[]>('getRefs', {}))
+      ...branches
         .filter((ref) => ref.kind === 'branch')
         .map((branch) => ({ label: branch.name, description: branch.target.slice(0, 10), branchName: branch.name })),
     ],

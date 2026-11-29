@@ -156,14 +156,19 @@ impl GraphFilter {
     pub fn normalized(self) -> Self {
         let trim = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let refs = self.refs.map(|names| {
-            let mut seen = Vec::new();
+            // Linear dedup: this runs inline on the async request path,
+            // where a 16 MiB body can carry millions of names — a
+            // Vec::contains scan would block request handling for tens of
+            // seconds before the entry cap rejects the list.
+            let mut seen = std::collections::HashSet::new();
+            let mut unique = Vec::new();
             for name in names {
                 let name = name.trim().to_string();
-                if !name.is_empty() && !seen.contains(&name) {
-                    seen.push(name);
+                if !name.is_empty() && seen.insert(name.clone()) {
+                    unique.push(name);
                 }
             }
-            seen
+            unique
         });
         Self {
             author: trim(self.author),

@@ -243,15 +243,29 @@ fn collect_tips(repo: &gix::Repository) -> anyhow::Result<Vec<gix::ObjectId>> {
 fn collect_scoped_tips(repo: &gix::Repository, names: &[String]) -> Vec<gix::ObjectId> {
     let mut tips = Vec::new();
     for name in names {
-        let commit = repo
-            .rev_parse_single(name.as_bytes())
-            .ok()
-            .and_then(|id| id.object().ok())
-            .and_then(|obj| obj.peel_to_commit().ok());
-        match commit {
-            Some(commit) => {
-                if !tips.contains(&commit.id) {
-                    tips.push(commit.id);
+        // Revision syntax tries refs/tags BEFORE refs/heads, so a bare
+        // name would let a same-named tag shadow the selected branch.
+        // Resolve the branch namespaces first; only names that match
+        // neither fall back to general revision parsing.
+        let commit_id = ["refs/heads/", "refs/remotes/"]
+            .iter()
+            .find_map(|prefix| {
+                repo.try_find_reference(&format!("{prefix}{name}"))
+                    .ok()
+                    .flatten()
+                    .and_then(|mut r| r.peel_to_commit().ok().map(|c| c.id))
+            })
+            .or_else(|| {
+                repo.rev_parse_single(name.as_bytes())
+                    .ok()
+                    .and_then(|id| id.object().ok())
+                    .and_then(|obj| obj.peel_to_commit().ok())
+                    .map(|c| c.id)
+            });
+        match commit_id {
+            Some(id) => {
+                if !tips.contains(&id) {
+                    tips.push(id);
                 }
             }
             None => debug!(ref_name = %name, "skipping graph filter ref that does not resolve"),

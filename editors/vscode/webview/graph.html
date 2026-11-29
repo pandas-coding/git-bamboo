@@ -248,6 +248,28 @@
       outline: 1px solid var(--vscode-focusBorder, #007fd4);
       outline-offset: -1px;
     }
+    /* In-menu cap notice: the filter-row #branch-limit is easy to miss
+     * while clicking checkboxes down here, so the refusal also speaks
+     * inside the menu and flashes on every repeated refusal. */
+    #branch-menu-limit {
+      margin-top: 4px;
+      padding: 3px 5px;
+      border: 1px solid var(--vscode-inputValidation-warningBorder, transparent);
+      border-radius: 3px;
+      background: var(--vscode-inputValidation-warningBackground, transparent);
+      color: var(--vscode-inputValidation-warningForeground, var(--vscode-descriptionForeground));
+      font-size: 11px;
+    }
+    #branch-menu-limit[hidden] {
+      display: none;
+    }
+    #branch-menu-limit.flash {
+      animation: branch-limit-flash 0.6s ease-out;
+    }
+    @keyframes branch-limit-flash {
+      0% { background: var(--vscode-inputValidation-warningBorder, #ffcc00); }
+      100% { background: var(--vscode-inputValidation-warningBackground, transparent); }
+    }
     /* The list shrinks with the view: a short sidebar graph must still be
      * able to show the search box and the "All branches" action. */
     #branch-list {
@@ -358,6 +380,19 @@
       white-space: nowrap;
     }
     #filter-count[hidden] {
+      display: none;
+    }
+    /* Branch-scope cap notice: the engine REJECTS a longer list, so a
+     * refused selection must say why instead of silently doing nothing. */
+    #branch-limit {
+      flex: 0 1 auto;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 11px;
+      color: var(--vscode-inputValidation-warningForeground, var(--vscode-descriptionForeground));
+    }
+    #branch-limit[hidden] {
       display: none;
     }
     /* Rebase-in-progress banner (below the toolbar): one line of state
@@ -606,6 +641,7 @@
         </button>
         <div id="branch-menu" role="dialog" aria-label="Select branches" hidden>
           <input id="branch-search" type="text" placeholder="Search branches" aria-label="Search branches" spellcheck="false" autocomplete="off">
+          <div id="branch-menu-limit" role="status" hidden></div>
           <div id="branch-list" role="group" aria-label="Branches"></div>
           <button id="branch-all" type="button">All branches (clear selection)</button>
         </div>
@@ -614,6 +650,7 @@
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4l8 8"/><path d="M12 4l-8 8"/></svg>
       </button>
       <span id="filter-count" aria-live="polite" hidden></span>
+      <span id="branch-limit" role="status" aria-live="polite" hidden></span>
       <span id="filter-chips"></span>
     </div>
     <div id="rebase-banner" role="status" aria-label="Rebase in progress" hidden>

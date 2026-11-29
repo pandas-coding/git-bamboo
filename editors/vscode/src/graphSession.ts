@@ -64,7 +64,7 @@ interface BranchStatusMessage {
 /** Ref-count cap for a graph filter, mirrored from the engine's
  *  `MAX_FILTER_REFS` (the engine re-validates; this drops payloads the UI
  *  could never have produced). */
-const MAX_FILTER_REFS = 64;
+export const MAX_FILTER_REFS = 64;
 
 /** Lane-area width bounds, mirrored from the webview (graph.js) so the host
  *  can validate webview-supplied widths before persisting them. */
@@ -269,6 +269,10 @@ export class GraphSession implements vscode.Disposable {
   private rebaseStatusSeq = 0;
   /** Sequence number so stale getGraph responses are dropped. */
   private requestSeq = 0;
+  /** Sequence number so stale getRefs responses are dropped. The engine
+   *  may answer out of order, and the webview prunes its branch scope
+   *  against each push — an older snapshot would drop a live branch. */
+  private refsSeq = 0;
   /** Current graph filter (normalized; null = unfiltered). Carried on
    *  every getGraph request and the EPOCH_MISMATCH retry so the filtered
    *  view survives invalidations (the epoch probe stays unfiltered — it
@@ -550,8 +554,10 @@ export class GraphSession implements vscode.Disposable {
   /** Pushes refs to the webview so it can render branch-tip tags. */
   private async sendRefs(): Promise<void> {
     if (this.disposed) return;
+    const seq = ++this.refsSeq;
     try {
       const refs = await this.client.getRefs();
+      if (seq !== this.refsSeq || this.disposed) return; // a newer refs request superseded this one
       await this.webview.postMessage({ type: 'refs', refs });
     } catch (err) {
       console.error('[git-bamboo] refs fetch for graph failed:', err);

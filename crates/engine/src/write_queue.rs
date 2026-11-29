@@ -2131,23 +2131,43 @@ async fn switch_branch(
 /// Anything else is handed to git unchanged (its own DWIM covers a bare
 /// `topic` that exists on exactly one remote).
 fn switch_argv(session: &Session, name: &str) -> Vec<String> {
-    let plain = || vec!["switch".to_string(), name.to_string()];
-    let Some((_, short)) = name.split_once('/') else {
+    // `--` before every bare positional: the derived short name escapes
+    // validate_ref_arg's leading-dash check (`origin/-cfoo` -> `-cfoo`),
+    // and git would parse it as an option instead of a branch.
+    let plain = || vec!["switch".to_string(), "--".to_string(), name.to_string()];
+    if !name.contains('/') {
         return plain();
-    };
+    }
     // No await while the repo lock is held: this is a pure ref lookup.
     let repo = session.gix_repo.lock().unwrap_or_else(|e| e.into_inner());
     let has_ref = |full: &str| repo.try_find_reference(full).ok().flatten().is_some();
     if has_ref(&format!("refs/heads/{name}")) || !has_ref(&format!("refs/remotes/{name}")) {
         return plain();
     }
+    // Remote names may themselves contain slashes (`forks/alice`), so the
+    // short name is what follows the longest CONFIGURED remote prefix —
+    // splitting on the first slash would target an unrelated branch.
+    let short = repo
+        .remote_names()
+        .iter()
+        .filter_map(|remote| std::str::from_utf8(remote.as_ref()).ok())
+        .filter_map(|remote| {
+            name.strip_prefix(&format!("{remote}/"))
+                .filter(|short| !short.is_empty())
+                .map(|short| (remote.len(), short))
+        })
+        .max_by_key(|(remote_len, _)| *remote_len)
+        .map(|(_, short)| short.to_string());
+    let Some(short) = short else {
+        return plain();
+    };
     if has_ref(&format!("refs/heads/{short}")) {
-        return vec!["switch".to_string(), short.to_string()];
+        return vec!["switch".to_string(), "--".to_string(), short];
     }
     vec![
         "switch".to_string(),
         "-c".to_string(),
-        short.to_string(),
+        short,
         "--track".to_string(),
         name.to_string(),
     ]
