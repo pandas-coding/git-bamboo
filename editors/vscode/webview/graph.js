@@ -24,6 +24,11 @@ import { formatTime, shortSha } from './util.js';
   /** Right padding inside the lane area after the last lane's column. */
   const GRAPH_RIGHT_PAD = 14;
 
+  /** Branch-scope cap, mirrored from the engine's `MAX_FILTER_REFS`. The
+   *  engine REJECTS a longer list (it does not truncate), so the UI must
+   *  never send one — a rejected filter would leave the graph unscoped. */
+  const MAX_FILTER_REFS = 64;
+
   /** dataset.commitId sentinel that forces fillRow to re-run (see
    *  refillRows): never equal to a real commit id or to '' (skeleton). */
   const REFILL_SENTINEL = '\u0000';
@@ -227,6 +232,20 @@ import { formatTime, shortSha } from './util.js';
     vscode.postMessage({ type: 'netOp', op: 'publish' });
   });
 
+  // Current-branch pill: the host opens the same branch switcher the
+  // status bar item does (one picker, three entry points).
+  const branchPill = document.getElementById('branch-pill');
+  const branchPillName = document.getElementById('branch-pill-name');
+  branchPill.addEventListener('click', () => vscode.postMessage({ type: 'switchBranch' }));
+
+  /** Shows the checked-out branch (or the short sha when detached). */
+  function updateBranchPill(branch, sha) {
+    branchPillName.textContent = branch || shortSha(sha);
+    branchPill.title = branch ? `On branch ${branch} — click to switch` : 'Detached HEAD — click to switch branch';
+    branchPill.setAttribute('aria-label', branchPill.title);
+    branchPill.hidden = false;
+  }
+
   updateToolbar();
 
   // -------------------------------------------------------------- filter bar
@@ -260,11 +279,18 @@ import { formatTime, shortSha } from './util.js';
 
   let filterTimer = 0;
 
+  function sameRefs(a, b) {
+    const left = (a && a.refs) || [];
+    const right = (b && b.refs) || [];
+    return left.length === right.length && left.every((name, i) => name === right[i]);
+  }
+
   function sameFilter(a, b) {
     return (
       (a ? a.author : null) === (b ? b.author : null) &&
       (a ? a.message : null) === (b ? b.message : null) &&
-      (a ? a.path : null) === (b ? b.path : null)
+      (a ? a.path : null) === (b ? b.path : null) &&
+      sameRefs(a, b)
     );
   }
 
@@ -272,7 +298,9 @@ import { formatTime, shortSha } from './util.js';
    *  echoes it: fields are pre-trimmed (or null); an all-null filter is
    *  no filter. */
   function normalizeSent(next) {
-    return next && (next.author || next.message || next.path) ? next : null;
+    return next && (next.author || next.message || next.path || (next.refs && next.refs.length))
+      ? next
+      : null;
   }
 
   function sendFilter(next) {
@@ -290,7 +318,7 @@ import { formatTime, shortSha } from './util.js';
    *  sends the whole filter (empty text clears that condition). */
   function commitFilterInput() {
     clearTimeout(filterTimer);
-    const base = filter ?? { author: null, message: null, path: null };
+    const base = filter ?? { author: null, message: null, path: null, refs: null };
     const text = filterInput.value.trim();
     sendFilter({ ...base, [filterType.value]: text || null });
   }
@@ -318,6 +346,21 @@ import { formatTime, shortSha } from './util.js';
     sendFilter(null);
   });
 
+  /** Replace the branch scope (null/empty = all branches). Names are full
+   *  ref paths (see refPath). Over-cap lists are refused here rather than
+   *  sent: the host drops them silently, which would leave the toolbar
+   *  showing a scope the graph never applied. */
+  function sendRefs(names) {
+    if (names && names.length > MAX_FILTER_REFS) {
+      showBranchLimit();
+      return;
+    }
+    branchLimit.hidden = true;
+    branchMenuLimit.hidden = true;
+    const base = filter ?? { author: null, message: null, path: null, refs: null };
+    sendFilter({ ...base, refs: names && names.length ? names : null });
+  }
+
   /** Inline DOM SVG × for chip remove buttons (CSP allows inline SVG).
    *  Invariant, so built once and cloned per chip. */
   const CHIP_REMOVE_ICON = (() => {
@@ -343,29 +386,49 @@ import { formatTime, shortSha } from './util.js';
     const active = filter
       ? ['author', 'message', 'path'].filter((type) => filter[type])
       : [];
-    filterClear.hidden = active.length === 0;
+    const refs = (filter && filter.refs) || [];
+    filterClear.hidden = active.length === 0 && refs.length === 0;
     for (const type of active) {
-      const chip = document.createElement('span');
-      chip.className = 'filter-chip';
-      const label = document.createElement('span');
-      label.className = 'chip-label';
-      label.textContent = `${type} ${filter[type]}`;
-      label.title = `${type}: ${filter[type]}`;
-      chip.appendChild(label);
-      const remove = document.createElement('button');
-      remove.className = 'chip-remove';
-      remove.type = 'button';
-      remove.title = `Remove the ${type} condition`;
-      remove.setAttribute('aria-label', `Remove the ${type} condition`);
-      remove.appendChild(CHIP_REMOVE_ICON.cloneNode(true));
-      remove.addEventListener('click', () => {
-        clearTimeout(filterTimer);
-        if (type === filterType.value) filterInput.value = '';
-        sendFilter({ ...filter, [type]: null });
-      });
-      chip.appendChild(remove);
-      filterChips.appendChild(chip);
+      filterChips.appendChild(
+        filterChip(`${type} ${filter[type]}`, `${type}: ${filter[type]}`, `Remove the ${type} condition`, () => {
+          clearTimeout(filterTimer);
+          if (type === filterType.value) filterInput.value = '';
+          sendFilter({ ...filter, [type]: null });
+        }),
+      );
     }
+    // One chip per selected branch: the scope is a union, and each branch
+    // drops out individually.
+    for (const path of refs) {
+      const name = refDisplayName(path);
+      filterChips.appendChild(
+        filterChip(`branch ${name}`, `branch: ${path}`, `Remove ${name} from the branch scope`, () => {
+          sendRefs(((filter && filter.refs) || []).filter((ref) => ref !== path));
+        }),
+      );
+    }
+    updateBranchFilterLabel();
+  }
+
+  /** One removable condition chip (textContent only — filter text and ref
+   *  names are untrusted). */
+  function filterChip(text, title, removeTitle, onRemove) {
+    const chip = document.createElement('span');
+    chip.className = 'filter-chip';
+    const label = document.createElement('span');
+    label.className = 'chip-label';
+    label.textContent = text;
+    label.title = title;
+    chip.appendChild(label);
+    const remove = document.createElement('button');
+    remove.className = 'chip-remove';
+    remove.type = 'button';
+    remove.title = removeTitle;
+    remove.setAttribute('aria-label', removeTitle);
+    remove.appendChild(CHIP_REMOVE_ICON.cloneNode(true));
+    remove.addEventListener('click', onRemove);
+    chip.appendChild(remove);
+    return chip;
   }
 
   /** Validates a host filterState payload: a filter object with
@@ -380,7 +443,14 @@ import { formatTime, shortSha } from './util.js';
     const message = field(payload.message);
     const path = field(payload.path);
     if (author === undefined || message === undefined || path === undefined) return undefined;
-    return author || message || path ? { author, message, path } : null;
+    let refs = null;
+    if (payload.refs !== null && payload.refs !== undefined) {
+      if (!Array.isArray(payload.refs) || !payload.refs.every((n) => typeof n === 'string')) {
+        return undefined;
+      }
+      refs = payload.refs.length ? [...payload.refs] : null;
+    }
+    return author || message || path || refs ? { author, message, path, refs } : null;
   }
 
   /** A new filter is a new query: the hit list occupies a different row
@@ -433,12 +503,191 @@ import { formatTime, shortSha } from './util.js';
       filterCount.hidden = true;
       return;
     }
+    // A branch-only scope stays on the engine's windowed walk, so its
+    // total is a lower bound exactly like the unfiltered graph's — show
+    // "≥ N" rather than a precise-looking count that would lie.
+    const lowerBound = page.truncated || !(filter.author || filter.message || filter.path);
     filterCount.hidden = false;
-    filterCount.textContent = `${page.truncated ? '\u2265 ' : ''}${total} commit${total === 1 ? '' : 's'}`;
+    filterCount.textContent = `${lowerBound ? '\u2265 ' : ''}${total} commit${total === 1 ? '' : 's'}`;
     filterCount.title = page.truncated
       ? 'At least this many commits match — the walk hit a safety cap'
-      : 'Commits matching the filter';
+      : lowerBound
+        ? 'At least this many commits are on the selected branches — scroll to load more'
+        : 'Commits matching the filter';
   }
+
+  // ------------------------------------------------------- branch scope menu
+
+  const branchFilterBtn = document.getElementById('branch-filter-btn');
+  const branchFilterLabel = document.getElementById('branch-filter-label');
+  const branchMenu = document.getElementById('branch-menu');
+  const branchSearch = document.getElementById('branch-search');
+  const branchList = document.getElementById('branch-list');
+  const branchAll = document.getElementById('branch-all');
+  const branchLimit = document.getElementById('branch-limit');
+  const branchMenuLimit = document.getElementById('branch-menu-limit');
+
+  /** Selectable branches (local + remote-tracking) from the latest refs
+   *  push — the dropdown's option space. `path` is the selection identity;
+   *  `name` is display-only. */
+  let branchRefs = [];
+
+  /** Full ref path of a selectable branch — its identity in the filter and
+   *  on the wire. getRefs reports bare names, so a local `origin/x`
+   *  (refs/heads/origin/x) and a remote `origin/x` (refs/remotes/origin/x)
+   *  display identically: the bare name would collapse their checkboxes
+   *  and resolve to the local tip, making a remote-only scope inexpressible. */
+  function refPath(ref) {
+    return `${ref.kind === 'branch' ? 'refs/heads/' : 'refs/remotes/'}${ref.name}`;
+  }
+
+  /** Display name of a scope entry (a full ref path, or a bare name from an
+   *  older surface — both display the same). */
+  function refDisplayName(path) {
+    return path.replace(/^refs\/(?:heads|remotes)\//, '');
+  }
+
+  /** The cap notice lives in the filter row, so it is visible whether or
+   *  not the dropdown is open. Cleared by the next accepted scope change. */
+  function showBranchLimit() {
+    branchLimit.textContent = `At most ${MAX_FILTER_REFS} branches`;
+    branchLimit.title = `A branch scope is limited to ${MAX_FILTER_REFS} branches — remove one first`;
+    branchLimit.hidden = false;
+    branchMenuLimit.textContent = `At most ${MAX_FILTER_REFS} branches — remove one first`;
+    branchMenuLimit.hidden = false;
+    // Restart the flash so every repeated refusal is visibly acknowledged.
+    branchMenuLimit.classList.remove('flash');
+    void branchMenuLimit.offsetWidth;
+    branchMenuLimit.classList.add('flash');
+  }
+
+  /** Button label: the single selected branch, a count, or "All branches". */
+  function updateBranchFilterLabel() {
+    const refs = (filter && filter.refs) || [];
+    const names = refs.map(refDisplayName);
+    branchFilterLabel.textContent =
+      refs.length === 0 ? 'All branches' : refs.length === 1 ? names[0] : `${refs.length} branches`;
+    branchFilterBtn.title = refs.length
+      ? `Showing commits reachable from: ${names.join(', ')}`
+      : 'Show only commits reachable from the selected branches';
+    // Sync in place rather than rebuilding: a rebuild would drop the
+    // keyboard focus from the checkbox the user just toggled.
+    if (!branchMenu.hidden) {
+      for (const box of branchList.querySelectorAll('input[type="checkbox"]')) {
+        box.checked = refs.includes(box.dataset.name);
+      }
+    }
+  }
+
+  /** Rebuilds the checkbox list from branchRefs + the search text. Checked
+   *  state comes from the authoritative filter, so an echo from another
+   *  surface (palette, reloaded webview) resyncs the open menu too. */
+  function renderBranchList() {
+    const needle = branchSearch.value.trim().toLowerCase();
+    const selected = (filter && filter.refs) || [];
+    const matches = branchRefs.filter((ref) => ref.name.toLowerCase().includes(needle));
+    branchList.textContent = '';
+    if (matches.length === 0) {
+      const empty = document.createElement('div');
+      empty.id = 'branch-empty';
+      empty.textContent = branchRefs.length ? 'No matching branch' : 'No branches';
+      branchList.appendChild(empty);
+      return;
+    }
+    let group = '';
+    for (const ref of matches) {
+      const kind = ref.kind === 'branch' ? 'Local branches' : 'Remote branches';
+      if (kind !== group) {
+        group = kind;
+        const heading = document.createElement('div');
+        heading.className = 'branch-group';
+        heading.textContent = kind;
+        branchList.appendChild(heading);
+      }
+      const item = document.createElement('label');
+      item.className = ref.kind === 'branch' ? 'branch-item' : 'branch-item remote';
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.dataset.name = ref.path;
+      box.checked = selected.includes(ref.path);
+      box.addEventListener('change', () => {
+        const current = (filter && filter.refs) || [];
+        // Refuse the selection that would exceed the cap: the engine
+        // rejects the whole list, so sending it would apply nothing.
+        if (box.checked && current.length >= MAX_FILTER_REFS) {
+          box.checked = false;
+          showBranchLimit();
+          return;
+        }
+        sendRefs(
+          box.checked
+            ? [...current, ref.path]
+            : current.filter((path) => path !== ref.path),
+        );
+      });
+      const name = document.createElement('span');
+      name.className = 'branch-item-name';
+      name.textContent = ref.name; // textContent: ref names are untrusted
+      name.title = ref.name;
+      item.appendChild(box);
+      item.appendChild(name);
+      branchList.appendChild(item);
+    }
+  }
+
+  function setBranchMenuOpen(open) {
+    branchMenu.hidden = !open;
+    branchFilterBtn.setAttribute('aria-expanded', String(open));
+    branchMenu.style.left = '';
+    if (open) {
+      branchSearch.value = '';
+      branchMenuLimit.hidden = true;
+      renderBranchList();
+      clampBranchMenu();
+      branchSearch.focus();
+    }
+  }
+
+  /** Keep the overlay inside the container. The button is the filter row's
+   *  trailing item, so a left-anchored menu would hang past the right edge
+   *  and #container's overflow:hidden clips it with no scroll escape. Shift
+   *  left only as far as the button's own offset allows, so the narrow
+   *  (wrapped-row) layout never clips the other edge instead. */
+  function clampBranchMenu() {
+    const bounds = document.getElementById('container').getBoundingClientRect();
+    const menu = branchMenu.getBoundingClientRect();
+    const overflow = menu.right - bounds.right;
+    if (overflow <= 0) return;
+    const slack = Math.max(0, menu.left - bounds.left);
+    branchMenu.style.left = `${-Math.min(overflow, slack)}px`;
+  }
+
+  // A sidebar drag re-creates the overflow while the menu is open.
+  window.addEventListener('resize', () => {
+    if (branchMenu.hidden) return;
+    branchMenu.style.left = '';
+    clampBranchMenu();
+  });
+
+  branchFilterBtn.addEventListener('click', () => setBranchMenuOpen(branchMenu.hidden));
+  branchSearch.addEventListener('input', renderBranchList);
+  branchAll.addEventListener('click', () => {
+    sendRefs(null);
+    setBranchMenuOpen(false);
+  });
+  // Click-away and Escape close the menu (the graph rows below must stay
+  // clickable — the menu is an overlay, not a modal).
+  document.addEventListener('pointerdown', (e) => {
+    if (branchMenu.hidden) return;
+    if (e.target instanceof Node && document.getElementById('branch-filter').contains(e.target)) return;
+    setBranchMenuOpen(false);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !branchMenu.hidden) {
+      setBranchMenuOpen(false);
+      branchFilterBtn.focus();
+    }
+  });
 
   /** Refs by commit id (branch/tag/remote tips, from getRefs). */
   let branchTips = new Map();
@@ -511,9 +760,25 @@ import { formatTime, shortSha } from './util.js';
     const commit = commits.get(Number(rowEl.dataset.row));
     vscode.postMessage({
       type: 'contextTarget',
-      commit: commit ? { id: commit.id, message: commit.message } : null,
+      commit: commit
+        ? { id: commit.id, message: commit.message, branches: branchNamesAt(commit.id) }
+        : null,
     });
   });
+
+  /** Branch names (local + remote-tracking) whose tip is this commit —
+   *  what "Switch to This Branch" acts on. Tags are not branches, and a
+   *  remote HEAD symref (`origin/HEAD`) is not a branch either: git refuses
+   *  to check it out, so it must never reach the switch command. */
+  function branchNamesAt(id) {
+    return (branchTips.get(id) || [])
+      .filter(
+        (ref) =>
+          (ref.kind === 'branch' || ref.kind === 'remote_branch') &&
+          !(ref.kind === 'remote_branch' && ref.name.endsWith('/HEAD')),
+      )
+      .map((ref) => ref.name);
+  }
 
   // ------------------------------------------------------------- row rendering
 
@@ -566,9 +831,17 @@ import { formatTime, shortSha } from './util.js';
     // Native webview/context menu targeting: only real commit rows opt in
     // (skeleton rows show no menu). The value is static JSON, not markup.
     if (commit) {
+      // `branchTip` gates the "Switch to This Branch" entry: only rows
+      // that actually show a branch pill offer it. A string (not a
+      // boolean) so the menu's `branchTip == yes` clause compares two
+      // strings, like every other webviewSection clause.
       el.setAttribute(
         'data-vscode-context',
-        JSON.stringify({ webviewSection: 'commitRow', preventDefaultContextMenuItems: true }),
+        JSON.stringify({
+          webviewSection: 'commitRow',
+          branchTip: branchNamesAt(commit.id).length > 0 ? 'yes' : 'no',
+          preventDefaultContextMenuItems: true,
+        }),
       );
     } else {
       el.removeAttribute('data-vscode-context');
@@ -973,6 +1246,7 @@ import { formatTime, shortSha } from './util.js';
     } else if (message.type === 'head' && typeof message.sha === 'string') {
       // Force re-fill of rendered rows so the HEAD marker moves.
       headSha = message.sha;
+      updateBranchPill(typeof message.branch === 'string' ? message.branch : null, message.sha);
       refillRows();
     } else if (message.type === 'graphWidth') {
       // Host-persisted width from the 'ready' handshake (null = auto). Clamp
@@ -1012,13 +1286,28 @@ import { formatTime, shortSha } from './util.js';
   /** Index ref tips (branch/tag/remote) by target commit id and re-render. */
   function applyRefs(refs) {
     branchTips = new Map();
+    const selectable = [];
     for (const ref of refs) {
       if (!ref || typeof ref.name !== 'string' || !ref.target) continue;
       if (!Object.hasOwn(REF_ORDER, ref.kind)) continue; // branch | tag | remote_branch
       const list = branchTips.get(ref.target);
       if (list) list.push({ name: ref.name, kind: ref.kind });
       else branchTips.set(ref.target, [{ name: ref.name, kind: ref.kind }]);
+      if (ref.kind === 'branch' || ref.kind === 'remote_branch') {
+        selectable.push({ name: ref.name, kind: ref.kind, path: refPath(ref) });
+      }
     }
+    // Local branches first, then remote-tracking ones, each alphabetical.
+    branchRefs = selectable.sort(
+      (a, b) => REF_ORDER[a.kind] - REF_ORDER[b.kind] || a.name.localeCompare(b.name),
+    );
+    // A selected branch can be deleted outside the graph: drop it from the
+    // scope instead of silently showing an empty graph forever.
+    const selected = (filter && filter.refs) || [];
+    const alive = selected.filter((path) => branchRefs.some((ref) => ref.path === path));
+    if (alive.length !== selected.length) sendRefs(alive);
+    else updateBranchFilterLabel();
+    if (!branchMenu.hidden) renderBranchList(); // the option space moved
     // Force re-fill of already-rendered rows so tags appear without a scroll.
     refillRows();
   }

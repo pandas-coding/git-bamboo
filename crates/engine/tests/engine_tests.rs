@@ -766,6 +766,15 @@ fn graph_filter(
         author: author.map(str::to_string),
         message: message.map(str::to_string),
         path: path.map(str::to_string),
+        refs: None,
+    }
+}
+
+/// A refs-scoped filter (branch selection in the graph toolbar).
+fn refs_filter(names: &[&str]) -> bamboo_protocol::GraphFilter {
+    bamboo_protocol::GraphFilter {
+        refs: Some(names.iter().map(|s| s.to_string()).collect()),
+        ..Default::default()
     }
 }
 
@@ -1049,6 +1058,7 @@ async fn graph_filter_empty_filter_equals_unfiltered() -> anyhow::Result<()> {
             author: Some("   ".into()),
             message: None,
             path: None,
+            refs: Some(vec!["  ".into()]),
         }),
         &bamboo_engine::graph_filter::FilterLimits::default(),
     )?;
@@ -1060,6 +1070,178 @@ async fn graph_filter_empty_filter_equals_unfiltered() -> anyhow::Result<()> {
     assert_eq!(filtered.commits.len(), 1);
     let again = bamboo_engine::gix_read::read_graph_page(&session, &viewport)?;
     assert_eq!(again.commits.len(), 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn graph_filter_refs_scope_narrows_the_walk() -> anyhow::Result<()> {
+    let dir = filter_repo()?;
+    let session = open_session(&dir).await?;
+
+    // feature stops before the merge: the merge commit is main-only.
+    let page = filtered_page(&session, &refs_filter(&["feature"])).await?;
+    assert_messages(
+        &page,
+        &[
+            "fix: engine crash",
+            "feat: add engine",
+            "fix typo in guide",
+            "init project",
+        ],
+    );
+    assert!(!page.has_more);
+
+    // Several refs are a union, and ordering stays newest-first.
+    let page = filtered_page(&session, &refs_filter(&["feature", "main"])).await?;
+    assert_messages(
+        &page,
+        &[
+            "merge feature",
+            "fix: engine crash",
+            "feat: add engine",
+            "fix typo in guide",
+            "init project",
+        ],
+    );
+
+    // A ref that no longer resolves is skipped, not an error; when none
+    // resolve the page is empty (the client's filter outlived the branch).
+    let page = filtered_page(&session, &refs_filter(&["feature", "gone"])).await?;
+    assert_eq!(page.commits.len(), 4);
+    let page = filtered_page(&session, &refs_filter(&["gone"])).await?;
+    assert_messages(&page, &[]);
+    assert_eq!(page.total_approx, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn graph_filter_refs_scope_full_paths_separate_local_and_remote_namesakes() -> anyhow::Result<()> {
+    // The graph UI selects branches by full ref path: refs/heads/origin/x
+    // and refs/remotes/origin/x both display as "origin/x", so a bare name
+    // cannot express a remote-only scope (it resolves to the local tip).
+    let dir = filter_repo()?;
+    let local_tip = gitq(dir.path(), &["rev-parse", "main"])?.trim().to_string();
+    let remote_tip = gitq(dir.path(), &["rev-parse", "feature"])?.trim().to_string();
+    gitq(dir.path(), &["update-ref", "refs/heads/origin/feature", &local_tip])?;
+    gitq(
+        dir.path(),
+        &["update-ref", "refs/remotes/origin/feature", &remote_tip],
+    )?;
+    let session = open_session(&dir).await?;
+
+    let page = filtered_page(&session, &refs_filter(&["refs/remotes/origin/feature"])).await?;
+    assert_messages(
+        &page,
+        &[
+            "fix: engine crash",
+            "feat: add engine",
+            "fix typo in guide",
+            "init project",
+        ],
+    );
+
+    let page = filtered_page(&session, &refs_filter(&["refs/heads/origin/feature"])).await?;
+    assert_messages(
+        &page,
+        &[
+            "merge feature",
+            "fix: engine crash",
+            "feat: add engine",
+            "fix typo in guide",
+            "init project",
+        ],
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn graph_filter_refs_scope_prefers_the_branch_over_a_same_named_tag() -> anyhow::Result<()> {
+    let dir = filter_repo()?;
+    // git's revision syntax tries refs/tags before refs/heads, so a tag
+    // named like the branch must not shadow the selected branch's history.
+    let init = gitq(dir.path(), &["rev-list", "--max-parents=0", "HEAD"])?
+        .trim()
+        .to_string();
+    gitq(dir.path(), &["tag", "feature", &init])?;
+    let session = open_session(&dir).await?;
+
+    let page = filtered_page(&session, &refs_filter(&["feature"])).await?;
+    assert_messages(
+        &page,
+        &[
+            "fix: engine crash",
+            "feat: add engine",
+            "fix typo in guide",
+            "init project",
+        ],
+    );
+
+    // An explicitly tag-qualified name still resolves to the tag.
+    let page = filtered_page(&session, &refs_filter(&["tags/feature"])).await?;
+    assert_messages(&page, &["init project"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn graph_filter_refs_scope_combines_with_predicates() -> anyhow::Result<()> {
+    let dir = filter_repo()?;
+    let session = open_session(&dir).await?;
+
+    // Scope AND predicate: the merge commit matches "merge" but is out of
+    // feature's reach, so it must not appear.
+    let mut filter = refs_filter(&["feature"]);
+    filter.message = Some("fix".into());
+    let page = filtered_page(&session, &filter).await?;
+    assert_messages(&page, &["fix: engine crash", "fix typo in guide"]);
+    assert_eq!(page.total_approx, 2);
+
+    // Same predicate, wider scope: the merge is back.
+    let mut filter = refs_filter(&["main"]);
+    filter.message = Some("merge".into());
+    assert_messages(&filtered_page(&session, &filter).await?, &["merge feature"]);
+
+    // Paging over a scoped+filtered view slices the memoized hit list.
+    let viewport = bamboo_protocol::GraphViewport {
+        offset: 1,
+        limit: 1,
+        anchor_commit: None,
+        epoch: session.current_epoch(),
+    };
+    let mut filter = refs_filter(&["feature"]);
+    filter.message = Some("fix".into());
+    let page = bamboo_engine::gix_read::read_graph_page_with_limits(
+        &session,
+        &viewport,
+        Some(&filter),
+        &bamboo_engine::graph_filter::FilterLimits::default(),
+    )?;
+    assert_messages(&page, &["fix typo in guide"]);
+    assert_eq!(page.total_approx, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn graph_filter_refs_scope_pages_without_materializing() -> anyhow::Result<()> {
+    let dir = filter_repo()?;
+    let session = open_session(&dir).await?;
+
+    // refs-only stays on the windowed path: a page limit smaller than the
+    // branch history still reports has_more (a materialized filtered view
+    // would report the exact hit count instead).
+    let viewport = bamboo_protocol::GraphViewport {
+        offset: 0,
+        limit: 1,
+        anchor_commit: None,
+        epoch: session.current_epoch(),
+    };
+    let page = bamboo_engine::gix_read::read_graph_page_with_limits(
+        &session,
+        &viewport,
+        Some(&refs_filter(&["feature"])),
+        &bamboo_engine::graph_filter::FilterLimits::default(),
+    )?;
+    assert_messages(&page, &["fix: engine crash"]);
+    assert!(page.has_more);
     Ok(())
 }
 
@@ -1221,6 +1403,167 @@ async fn switch_branch_auto_stash_carries_changes() -> anyhow::Result<()> {
         .output()?;
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn switch_branch_checks_out_remote_branch_as_tracking_branch() -> anyhow::Result<()> {
+    let (work, _origin) = test_repo_with_origin()?;
+    // origin/feature exists, the local branch does not.
+    gitq(work.path(), &["push", "-q", "origin", "feature"])?;
+    gitq(work.path(), &["branch", "-D", "feature"])?;
+    let session = open_session(&work).await?;
+
+    session
+        .enqueue_write(WriteCommand::SwitchBranch {
+            name: "origin/feature".to_string(),
+            auto_stash: true,
+        })
+        .await?
+        .expect_output();
+
+    let head = std::fs::read_to_string(work.path().join(".git").join("HEAD"))?;
+    assert!(head.trim() == "ref: refs/heads/feature", "HEAD: {head}");
+    assert_eq!(
+        gitq(work.path(), &["rev-parse", "--abbrev-ref", "feature@{upstream}"])?
+            .trim(),
+        "origin/feature"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn switch_branch_prefers_an_existing_local_branch_over_the_remote_name() -> anyhow::Result<()> {
+    let (work, _origin) = test_repo_with_origin()?;
+    // Both origin/feature and a local feature exist: the local branch is
+    // what the user means, and no second branch is created.
+    gitq(work.path(), &["push", "-q", "origin", "feature"])?;
+    let session = open_session(&work).await?;
+
+    session
+        .enqueue_write(WriteCommand::SwitchBranch {
+            name: "origin/feature".to_string(),
+            auto_stash: true,
+        })
+        .await?
+        .expect_output();
+
+    let head = std::fs::read_to_string(work.path().join(".git").join("HEAD"))?;
+    assert!(head.trim() == "ref: refs/heads/feature", "HEAD: {head}");
+    assert_eq!(
+        gitq(work.path(), &["branch", "--list", "--format=%(refname:short)"])?
+            .lines()
+            .filter(|l| *l == "feature")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn switch_branch_handles_a_remote_name_containing_a_slash() -> anyhow::Result<()> {
+    // git allows slashes in remote names, so the local short name is the
+    // part after the REMOTE prefix, not after the first slash.
+    let (work, origin) = test_repo_with_origin()?;
+    gitq(
+        work.path(),
+        &["remote", "add", "forks/alice", origin.path().to_str().unwrap()],
+    )?;
+    gitq(work.path(), &["push", "-q", "forks/alice", "feature"])?;
+    gitq(work.path(), &["branch", "-D", "feature"])?;
+    let session = open_session(&work).await?;
+
+    session
+        .enqueue_write(WriteCommand::SwitchBranch {
+            name: "forks/alice/feature".to_string(),
+            auto_stash: true,
+        })
+        .await?
+        .expect_output();
+
+    let head = std::fs::read_to_string(work.path().join(".git").join("HEAD"))?;
+    assert_eq!(head.trim(), "ref: refs/heads/feature", "HEAD: {head}");
+    assert_eq!(
+        gitq(work.path(), &["rev-parse", "--abbrev-ref", "feature@{upstream}"])?
+            .trim(),
+        "forks/alice/feature"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn switch_branch_slashed_remote_does_not_land_on_an_unrelated_local_branch() -> anyhow::Result<()> {
+    // `alice/feature` is an unrelated local branch at another commit: the
+    // remote tip is what the user asked for.
+    let (work, origin) = test_repo_with_origin()?;
+    gitq(
+        work.path(),
+        &["remote", "add", "forks/alice", origin.path().to_str().unwrap()],
+    )?;
+    gitq(work.path(), &["push", "-q", "forks/alice", "feature"])?;
+    let remote_tip = gitq(work.path(), &["rev-parse", "refs/remotes/forks/alice/feature"])?
+        .trim()
+        .to_string();
+    gitq(work.path(), &["branch", "alice/feature", "main"])?;
+    gitq(work.path(), &["branch", "-D", "feature"])?;
+    let session = open_session(&work).await?;
+
+    session
+        .enqueue_write(WriteCommand::SwitchBranch {
+            name: "forks/alice/feature".to_string(),
+            auto_stash: true,
+        })
+        .await?
+        .expect_output();
+
+    let head = std::fs::read_to_string(work.path().join(".git").join("HEAD"))?;
+    assert_eq!(head.trim(), "ref: refs/heads/feature", "HEAD: {head}");
+    assert_eq!(
+        gitq(work.path(), &["rev-parse", "HEAD"])?.trim(),
+        remote_tip,
+        "landed on the unrelated local alice/feature"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn switch_branch_dash_prefixed_short_name_is_not_a_git_option() -> anyhow::Result<()> {
+    // A short name derived from a remote-tracking ref can start with '-'
+    // (`origin/-cfoo` -> `-cfoo`), which git would parse as an option:
+    // `-cfoo` silently creates branch `foo`, `--detach` detaches HEAD.
+    for short in ["-cfoo", "--detach"] {
+        let (dir, _origin) = test_repo_with_origin()?;
+        let local_tip = gitq(dir.path(), &["rev-parse", "feature"])?.trim().to_string();
+        let remote_tip = gitq(dir.path(), &["rev-parse", "main"])?.trim().to_string();
+        assert_ne!(local_tip, remote_tip);
+        gitq(dir.path(), &["update-ref", &format!("refs/heads/{short}"), &local_tip])?;
+        gitq(
+            dir.path(),
+            &["update-ref", &format!("refs/remotes/origin/{short}"), &remote_tip],
+        )?;
+        let session = open_session(&dir).await?;
+
+        session
+            .enqueue_write(WriteCommand::SwitchBranch {
+                name: format!("origin/{short}"),
+                auto_stash: true,
+            })
+            .await?
+            .expect_output();
+
+        let head = std::fs::read_to_string(dir.path().join(".git").join("HEAD"))?;
+        assert_eq!(head.trim(), format!("ref: refs/heads/{short}"), "HEAD: {head}");
+        assert_eq!(
+            gitq(dir.path(), &["rev-parse", "HEAD"])?.trim(),
+            local_tip,
+            "{short}: landed on the wrong commit"
+        );
+        let branches = gitq(dir.path(), &["branch", "--list", "--format=%(refname:short)"])?;
+        assert!(
+            !branches.lines().any(|l| l == "foo"),
+            "{short}: git created a branch from an option: {branches}"
+        );
+    }
     Ok(())
 }
 

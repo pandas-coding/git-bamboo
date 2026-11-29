@@ -25,11 +25,11 @@ import { GraphWebviewProvider } from './graphWebview';
 import { openGraphPanel, registerGraphPanelSerializer } from './graphPanel';
 import { openCommitDetailPanel } from './commitDetail';
 import { openRebasePlanPanel, registerRebasePanelSerializer, runRebasePanelCommand } from './rebasePanel';
-import { applyGraphFilter, currentGraphFilter, takeGraphContextTarget, type GraphContextCommit } from './graphSession';
+import { applyGraphFilter, currentGraphFilter, MAX_FILTER_REFS, takeGraphContextTarget, type GraphContextCommit } from './graphSession';
 import { HeadContentProvider } from './headContent';
 import { HunkStagingController, STAGE_HUNK_COMMAND, UNSTAGE_HUNK_COMMAND } from './hunkStaging';
 import { trustedSetting, withNetOpGuard } from './netOps';
-import type { GraphFilter, InitializeResult, RepoState } from './types';
+import type { GraphFilter, InitializeResult, Ref, RepoState } from './types';
 import { BRANCH_STATUS_DEBOUNCE_MS, debounce, errorMessage } from './util';
 
 let activeClient: EngineClient | undefined;
@@ -195,6 +195,54 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
     });
   }
+  // Context-menu "Switch to This Branch": only offered on rows that show
+  // a branch pill (`branchTip == yes` in the row's webview context). Several
+  // branches can tip the same commit — pick one when they do.
+  registerCommand(context, 'gitBamboo.graph.switchBranchAt', () =>
+    withGraphTarget(async ({ client, commit }) => {
+      if (commit.branches.length === 0) {
+        vscode.window.showInformationMessage(
+          'Git Bamboo: no branch points at this commit — use "Checkout Commit (New Branch)…" instead.',
+        );
+        return;
+      }
+      const name =
+        commit.branches.length === 1
+          ? commit.branches[0]
+          : await vscode.window.showQuickPick(commit.branches, {
+              placeHolder: `Switch to which branch at ${commit.id.slice(0, 8)}?`,
+            });
+      if (!name) return;
+      try {
+        // The engine checks a remote name out as its LOCAL short-name
+        // branch when one exists. When that branch sits on another commit,
+        // switching would land the worktree (and the popped auto-stash)
+        // somewhere other than the right-clicked row — ask, don't decide.
+        const local = await divergedLocalBranch(client, name, commit.id);
+        if (local) {
+          const choice = await vscode.window.showWarningMessage(
+            `Git Bamboo: local ${local.name} is at ${local.target.slice(0, 8)}, not the right-clicked ${commit.id.slice(0, 8)}.`,
+            {
+              modal: true,
+              detail: `Switching to ${name} checks out the existing local branch ${local.name}. Create a new branch at ${commit.id.slice(0, 8)} instead to stay on the right-clicked commit.`,
+            },
+            `Switch to ${local.name}`,
+            'New branch at this commit',
+          );
+          if (!choice) return;
+          if (choice === 'New branch at this commit') {
+            const created = await promptBranchName(`Create branch at ${commit.id.slice(0, 8)}`);
+            if (!created) return;
+            await createBranchAt(client, commit.id, created);
+            await switchToBranch(client, created);
+            return;
+          }
+        }
+        await switchToBranch(client, name);
+      } catch (err) {
+        vscode.window.showErrorMessage(`Git Bamboo: switch failed — ${errorMessage(err)}`);
+      }
+    }));
   registerCommand(context, 'gitBamboo.graph.createBranchAt', () =>
     withGraphTarget(async ({ client, commit }) => {
       const name = await promptBranchName(`Create branch at ${commit.id.slice(0, 8)}`);
@@ -266,8 +314,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       );
       return;
     }
-    type FilterField = 'message' | 'author' | 'path';
+    type FilterField = 'message' | 'author' | 'path' | 'refs';
     const items: { label: string; description: string; field: FilterField | null }[] = [
+      { label: 'Branches', description: 'Show only commits reachable from the selected branches', field: 'refs' },
       { label: 'Message', description: 'Case-insensitive substring of the summary line', field: 'message' },
       { label: 'Author', description: 'Case-insensitive substring of name or email', field: 'author' },
       { label: 'Path', description: 'Case-sensitive substring of a changed path', field: 'path' },
@@ -279,9 +328,44 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       placeHolder: 'Filter the commit graph by…',
     });
     if (!pick) return;
-    const base: GraphFilter = current ?? { author: null, message: null, path: null };
+    const base: GraphFilter = current ?? { author: null, message: null, path: null, refs: null };
     if (pick.field === null) {
-      applyGraphFilter(activeClient, { author: null, message: null, path: null });
+      applyGraphFilter(activeClient, { author: null, message: null, path: null, refs: null });
+      return;
+    }
+    if (pick.field === 'refs') {
+      const refs = await activeClient.getRefs();
+      // Full ref paths are the scope's identity: a local `origin/x` and a
+      // remote `origin/x` display alike, and the bare name would resolve to
+      // the local tip. Labels stay short; the path rides on the item.
+      const items = refs
+        .filter((ref) => ref.kind === 'branch' || ref.kind === 'remote_branch')
+        .map((ref) => ({
+          label: ref.name,
+          description: ref.kind === 'branch' ? 'local' : 'remote',
+          path: `${ref.kind === 'branch' ? 'refs/heads/' : 'refs/remotes/'}${ref.name}`,
+        }))
+        .sort((a, b) => a.label.localeCompare(b.label));
+      const picked = await vscode.window.showQuickPick(
+        items.map((item) => ({ ...item, picked: base.refs?.includes(item.path) ?? false })),
+        {
+          placeHolder: `Show commits reachable from… (none = all branches, at most ${MAX_FILTER_REFS})`,
+          canPickMany: true,
+        },
+      );
+      if (!picked) return; // cancelled — keep the current filter
+      // The engine REJECTS an over-cap list, which would fail every graph
+      // request until the filter is cleared — refuse it here instead.
+      if (picked.length > MAX_FILTER_REFS) {
+        vscode.window.showWarningMessage(
+          `Git Bamboo: a branch scope is limited to ${MAX_FILTER_REFS} branches — ${picked.length} were selected, so the filter was left unchanged.`,
+        );
+        return;
+      }
+      applyGraphFilter(activeClient, {
+        ...base,
+        refs: picked.length > 0 ? picked.map((item) => item.path) : null,
+      });
       return;
     }
     const text = await vscode.window.showInputBox({
@@ -299,7 +383,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             : '',
     });
     if (text === undefined) return; // cancelled — keep the current filter
-    const next: GraphFilter = { author: base.author, message: base.message, path: base.path };
+    const next: GraphFilter = { ...base };
     next[pick.field] = text.trim() || null;
     applyGraphFilter(activeClient, next);
   });
@@ -505,6 +589,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // branch). getBranchStatus (Phase 1) is the data source; the same
   // refsChanged/headChanged notifications that refresh the graph drive it.
   const branchItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99);
+  // Clicking the branch name opens the branch switcher (the same picker
+  // the graph toolbar's branch pill and the palette use).
+  branchItem.command = 'gitBamboo.switchBranch';
   context.subscriptions.push(branchItem);
   let branchLabel = '';
   let branchTooltip = '';
@@ -521,8 +608,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       state.currentBranch = branch ?? undefined;
       branchLabel = branch ?? head.slice(0, 8);
       branchTooltip = branch
-        ? `Git Bamboo: on branch ${branch}`
-        : `Git Bamboo: detached HEAD at ${head}`;
+        ? `Git Bamboo: on branch ${branch} — click to switch branch`
+        : `Git Bamboo: detached HEAD at ${head} — click to switch branch`;
       renderBranchItem();
       branchItem.show();
     } catch (err) {
@@ -724,6 +811,31 @@ async function createBranchAt(client: EngineClient, id: string, name: string): P
 async function switchToBranch(client: EngineClient, name: string): Promise<void> {
   await client.request('switchBranch', { name, auto_stash: true });
   vscode.window.showInformationMessage(`Git Bamboo: checked out ${name}`);
+}
+
+/** The local branch the engine would really check out for `name`, when it
+ *  is NOT at `commitId`: a remote-tracking name whose short-name local
+ *  branch already exists elsewhere (the engine's deliberate precedence,
+ *  see switch_argv). Undefined when the switch lands on the given commit.
+ *  Throws when refs/remotes are unreadable — the caller must not fall back
+ *  to a switch it cannot verify. */
+async function divergedLocalBranch(
+  client: EngineClient,
+  name: string,
+  commitId: string,
+): Promise<Ref | undefined> {
+  const [refs, remotes] = await Promise.all([client.getRefs(), client.getRemotes()]);
+  if (!refs.some((ref) => ref.kind === 'remote_branch' && ref.name === name)) return undefined;
+  // Remote names may contain slashes (`forks/alice`), so the short name is
+  // what follows the LONGEST remote prefix — the engine's rule.
+  const remote = remotes
+    .map((r) => r.name)
+    .filter((r) => name.startsWith(`${r}/`))
+    .sort((a, b) => b.length - a.length)[0];
+  if (!remote) return undefined;
+  const short = name.slice(remote.length + 1);
+  const local = refs.find((ref) => ref.kind === 'branch' && ref.name === short);
+  return local && local.target !== commitId ? local : undefined;
 }
 
 /** Mirrors the engine's ref validation (validate_ref_arg in
