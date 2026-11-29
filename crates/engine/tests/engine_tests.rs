@@ -1246,6 +1246,66 @@ async fn graph_filter_refs_scope_pages_without_materializing() -> anyhow::Result
 }
 
 #[tokio::test]
+async fn graph_filter_refs_scope_peels_annotated_tags() -> anyhow::Result<()> {
+    // Scope names are any revision gix accepts: an annotated tag points at
+    // a tag OBJECT, so a commit-only conversion would skip it as
+    // unresolvable and return an empty page.
+    let dir = filter_repo()?;
+    gitq(dir.path(), &["tag", "-a", "v1", "-m", "release", "feature"])?;
+    let session = open_session(&dir).await?;
+    let page = filtered_page(&session, &refs_filter(&["v1"])).await?;
+    assert_messages(
+        &page,
+        &[
+            "fix: engine crash",
+            "feat: add engine",
+            "fix typo in guide",
+            "init project",
+        ],
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn graph_filter_refs_only_stays_windowed_past_preload_margin() -> anyhow::Result<()> {
+    // Routing pin: with a scoped history longer than offset+limit+
+    // PRELOAD_MARGIN (500), the refs-only windowed path reports the
+    // lower-bound count 501. A materialized filtered view would report the
+    // exact total (505) instead — on a small fixture both paths agree and
+    // the routing filter could be deleted without any test going red.
+    let dir = test_repo()?;
+    let tree = gitq(dir.path(), &["rev-parse", "HEAD^{tree}"])?.trim().to_string();
+    let mut parent = gitq(dir.path(), &["rev-parse", "HEAD"])?.trim().to_string();
+    for i in 0..502 {
+        parent = gitq(
+            dir.path(),
+            &["commit-tree", &tree, "-p", &parent, "-m", &format!("bulk {i}")],
+        )?
+        .trim()
+        .to_string();
+    }
+    gitq(dir.path(), &["branch", "long", &parent])?;
+    let session = open_session(&dir).await?;
+    let viewport = bamboo_protocol::GraphViewport {
+        offset: 0,
+        limit: 1,
+        anchor_commit: None,
+        epoch: session.current_epoch(),
+    };
+    let page = bamboo_engine::gix_read::read_graph_page_with_limits(
+        &session,
+        &viewport,
+        Some(&refs_filter(&["long"])),
+        &bamboo_engine::graph_filter::FilterLimits::default(),
+    )?;
+    assert_eq!(page.total_approx, 501, "refs-only must stay on the windowed path");
+    assert!(page.has_more);
+    assert!(!page.truncated);
+    assert_eq!(page.commits.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn graph_filter_epoch_mismatch_still_rejects() -> anyhow::Result<()> {
     let dir = filter_repo()?;
     let session = open_session(&dir).await?;
@@ -1429,6 +1489,15 @@ async fn switch_branch_checks_out_remote_branch_as_tracking_branch() -> anyhow::
             .trim(),
         "origin/feature"
     );
+    // The new branch must start at the REMOTE tip: fixture HEAD (main) is
+    // one commit ahead, so create-at-HEAD + set-upstream would pass the
+    // symbolic-ref and upstream assertions while checking out the wrong
+    // commit.
+    assert_eq!(
+        gitq(work.path(), &["rev-parse", "feature"])?.trim(),
+        gitq(work.path(), &["rev-parse", "origin/feature"])?.trim(),
+        "tracking branch must start at the remote tip, not HEAD"
+    );
     Ok(())
 }
 
@@ -1438,6 +1507,15 @@ async fn switch_branch_prefers_an_existing_local_branch_over_the_remote_name() -
     // Both origin/feature and a local feature exist: the local branch is
     // what the user means, and no second branch is created.
     gitq(work.path(), &["push", "-q", "origin", "feature"])?;
+    // Diverge AFTER the push: with identical tips a force-reset-to-remote
+    // implementation would pass every assertion while discarding local
+    // commits in real use.
+    gitq(work.path(), &["checkout", "-q", "feature"])?;
+    std::fs::write(work.path().join("local-only.txt"), "local\n")?;
+    gitq(work.path(), &["add", "."])?;
+    gitq(work.path(), &["commit", "-q", "-m", "local only"])?;
+    let local_tip = gitq(work.path(), &["rev-parse", "feature"])?.trim().to_string();
+    gitq(work.path(), &["checkout", "-q", "main"])?;
     let session = open_session(&work).await?;
 
     session
@@ -1456,6 +1534,50 @@ async fn switch_branch_prefers_an_existing_local_branch_over_the_remote_name() -
             .filter(|l| *l == "feature")
             .count(),
         1
+    );
+    let remote_tip = gitq(work.path(), &["rev-parse", "origin/feature"])?
+        .trim()
+        .to_string();
+    assert_ne!(local_tip, remote_tip);
+    assert_eq!(
+        gitq(work.path(), &["rev-parse", "HEAD"])?.trim(),
+        local_tip,
+        "switch must keep the diverged local tip, not reset to the remote"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn switch_branch_full_name_local_branch_wins_over_remote_tracking() -> anyhow::Result<()> {
+    // First precedence rule: a local branch literally named `origin/feature`
+    // (refs/heads/origin/feature) is plain-switched, even though a
+    // remote-tracking refs/remotes/origin/feature also exists.
+    let (work, _origin) = test_repo_with_origin()?;
+    gitq(work.path(), &["push", "-q", "origin", "feature"])?;
+    let remote_tip = gitq(work.path(), &["rev-parse", "refs/remotes/origin/feature"])?
+        .trim()
+        .to_string();
+    gitq(work.path(), &["branch", "origin/feature", "main"])?;
+    let local_tip = gitq(work.path(), &["rev-parse", "refs/heads/origin/feature"])?
+        .trim()
+        .to_string();
+    assert_ne!(local_tip, remote_tip);
+    let session = open_session(&work).await?;
+
+    session
+        .enqueue_write(WriteCommand::SwitchBranch {
+            name: "origin/feature".to_string(),
+            auto_stash: true,
+        })
+        .await?
+        .expect_output();
+
+    let head = std::fs::read_to_string(work.path().join(".git").join("HEAD"))?;
+    assert_eq!(head.trim(), "ref: refs/heads/origin/feature", "HEAD: {head}");
+    assert_eq!(
+        gitq(work.path(), &["rev-parse", "HEAD"])?.trim(),
+        local_tip,
+        "landed on the remote tip instead of the same-named local branch"
     );
     Ok(())
 }

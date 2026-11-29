@@ -93,13 +93,16 @@ export async function switchBranch(client: EngineClient): Promise<void> {
   if (remotes.length > 0) {
     items.push({ label: 'Remote branches', kind: vscode.QuickPickItemKind.Separator });
     for (const name of remotes) {
-      // A remote branch whose short name is already local switches to that
-      // local branch (engine rule) — say so instead of promising a checkout.
+      // Mirror the engine's FULL precedence (write_queue::switch_argv): a
+      // local branch with the full remote name wins first, then the short
+      // name, else a tracking checkout. Saying "checks out" when the engine
+      // plain-switches would promise the wrong commit.
       const short = name.slice(name.indexOf('/') + 1);
+      const target = locals.includes(name) ? name : locals.includes(short) ? short : null;
       items.push({
         label: name,
-        description: locals.includes(short)
-          ? `switches to local ${short}`
+        description: target
+          ? `switches to local ${target}`
           : 'checks out as a local tracking branch',
         branchName: name,
       });
@@ -120,20 +123,29 @@ export async function switchBranch(client: EngineClient): Promise<void> {
   if (picked.branchName) await switchToBranch(client, picked.branchName);
 }
 
-/** Switch to `name` with auto-stash, surfacing progress and errors. The
- *  engine checks a remote-tracking name out as a local tracking branch. */
-export async function switchToBranch(client: EngineClient, name: string): Promise<void> {
+/** Switch to `name` with auto-stash and a progress notification; THROWS
+ *  on failure so callers with a retry flow (checkout-at-commit) can catch
+ *  it. The single switch implementation — the extension host's row
+ *  context menu delegates here instead of keeping a private duplicate.
+ *  The engine checks a remote-tracking name out as a local tracking
+ *  branch. */
+export async function switchBranchWithProgress(client: EngineClient, name: string): Promise<void> {
   await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Notification, title: `Git Bamboo: switching to ${name}…` },
     async () => {
-      try {
-        await client.request('switchBranch', { name, auto_stash: true });
-        vscode.window.showInformationMessage(`Git Bamboo: switched to ${name}`);
-      } catch (err) {
-        vscode.window.showErrorMessage(`Git Bamboo: switch failed — ${errorMessage(err)}`);
-      }
+      await client.request('switchBranch', { name, auto_stash: true });
     },
   );
+  vscode.window.showInformationMessage(`Git Bamboo: switched to ${name}`);
+}
+
+/** Fire-and-forget switch: surfaces progress and errors itself. */
+export async function switchToBranch(client: EngineClient, name: string): Promise<void> {
+  try {
+    await switchBranchWithProgress(client, name);
+  } catch (err) {
+    vscode.window.showErrorMessage(`Git Bamboo: switch failed — ${errorMessage(err)}`);
+  }
 }
 
 /** Create a branch; resolves to its name on success (the switcher checks
