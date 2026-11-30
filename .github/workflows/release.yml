@@ -124,6 +124,14 @@ jobs:
             echo
             echo "Marketplace id is \`pandas-coding.bamboo-git\`. Upload the first VSIX with New extension, then publish the other platforms of this same version with Update / \`vsce publish --packagePath\`. Do not use New extension for the second file."
           } > "$notes"
-          gh release create "$GITHUB_REF_NAME" "${files[@]}" \
-            --title "$GITHUB_REF_NAME" \
-            --notes-file "$notes"
+          # Idempotent: reruns (and reruns after a manual partial release)
+          # must add/refresh assets instead of failing on the existing tag.
+          # Notes are left untouched on the upload path so a partial rerun
+          # cannot drop platforms from a manually curated description.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" \
+              --title "$GITHUB_REF_NAME" \
+              --notes-file "$notes"
+          fi
