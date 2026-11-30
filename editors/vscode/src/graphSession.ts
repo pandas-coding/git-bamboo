@@ -151,14 +151,15 @@ export function currentGraphFilter(client: EngineClient): GraphFilter | null | u
 
 /** Trim a filter's string fields and drop empty ones; an all-empty
  *  filter normalizes to null (no filter — the unfiltered path). Ref
- *  names are trimmed and de-duplicated the same way the engine does, so
- *  selecting one branch twice is not a new query. */
+ *  names are trimmed, de-duplicated and SORTED the same way the engine
+ *  does, so selecting one branch twice — or the same set in a different
+ *  order — is not a new query (the engine's memo key is order-sensitive). */
 export function normalizeGraphFilter(filter: GraphFilter): GraphFilter | null {
   const trim = (value: string | null): string | null => {
     const trimmed = value?.trim();
     return trimmed ? trimmed : null;
   };
-  const refs = [...new Set((filter.refs ?? []).map((name) => name.trim()).filter(Boolean))];
+  const refs = [...new Set((filter.refs ?? []).map((name) => name.trim()).filter(Boolean))].sort();
   const normalized: GraphFilter = {
     author: trim(filter.author),
     message: trim(filter.message),
@@ -227,19 +228,20 @@ function parseWebviewFilter(payload: unknown): GraphFilter | null | undefined {
 /** Branch names riding a contextTarget payload (trust boundary): only
  *  well-formed ref names survive, so a forged payload cannot smuggle an
  *  option-like argument into the switch command. The engine's
- *  `validate_ref_arg` is the enforcement point; this is the host's gate. */
+ *  `validate_ref_arg` is the enforcement point; this is the host's gate.
+ *  No count cap here: this list feeds the switch picker, never getGraph,
+ *  so the filter cap does not apply — truncating it would silently omit
+ *  branches whose pills are visibly on the row. */
 function parseContextBranches(payload: unknown): string[] {
   if (!Array.isArray(payload)) return [];
-  return payload
-    .filter(
-      (name): name is string =>
-        typeof name === 'string' &&
-        name.length > 0 &&
-        name.length <= 512 &&
-        !name.startsWith('-') &&
-        !/[\x00-\x1f\x7f]/.test(name),
-    )
-    .slice(0, MAX_FILTER_REFS);
+  return payload.filter(
+    (name): name is string =>
+      typeof name === 'string' &&
+      name.length > 0 &&
+      name.length <= 512 &&
+      !name.startsWith('-') &&
+      !/[\x00-\x1f\x7f]/.test(name),
+  );
 }
 
 /** Returns (and clears) the commit targeted by the graph context menu, if

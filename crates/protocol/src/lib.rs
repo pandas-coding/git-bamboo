@@ -151,8 +151,10 @@ impl GraphFilter {
     /// Normalize after deserialization: trim whitespace, drop empty strings.
     /// The server parse layer calls this before validation so an `""` field
     /// behaves exactly like an absent field on the wire. Ref names are also
-    /// de-duplicated (order preserved) — selecting the same branch twice
-    /// must not build a second memoized view.
+    /// de-duplicated and SORTED — the memo key is order-sensitive, and the
+    /// same branch set arriving in click order (webview) vs alphabetical
+    /// (palette) must reuse one memoized view, not evict a second slot.
+    /// The host and webview normalizers mirror this ordering.
     pub fn normalized(self) -> Self {
         let trim = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let refs = self.refs.map(|names| {
@@ -168,6 +170,7 @@ impl GraphFilter {
                     unique.push(name);
                 }
             }
+            unique.sort_unstable();
             unique
         });
         Self {

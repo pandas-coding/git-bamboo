@@ -806,11 +806,11 @@ async function createBranchAt(client: EngineClient, id: string, name: string): P
   vscode.window.showInformationMessage(`Git Bamboo: created branch ${name}`);
 }
 
-/** Switches to a branch (auto-stash protects a dirty worktree) and reports
- *  success. Throws on failure. */
+/** Thin throwing wrapper over the shared switch implementation (progress
+ *  notification included) for the flows that catch and retry themselves.
+ *  Throws on failure. */
 async function switchToBranch(client: EngineClient, name: string): Promise<void> {
-  await client.request('switchBranch', { name, auto_stash: true });
-  vscode.window.showInformationMessage(`Git Bamboo: checked out ${name}`);
+  await commands.switchBranchWithProgress(client, name);
 }
 
 /** The local branch the engine would really check out for `name`, when it

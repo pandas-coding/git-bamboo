@@ -295,22 +295,37 @@ import { formatTime, shortSha } from './util.js';
   }
 
   /** Normalize a payload this webview is about to send the way the host
-   *  echoes it: fields are pre-trimmed (or null); an all-null filter is
-   *  no filter. */
+   *  echoes it: trimmed fields (or null), refs de-duplicated and SORTED —
+   *  the engine's memo key is order-sensitive, so click order and
+   *  alphabetical order must compare equal here too. An all-empty filter
+   *  is no filter. */
   function normalizeSent(next) {
-    return next && (next.author || next.message || next.path || (next.refs && next.refs.length))
-      ? next
+    if (!next) return null;
+    const trim = (v) => (v && v.trim()) || null;
+    const refs = next.refs
+      ? [...new Set(next.refs.map((name) => name.trim()).filter(Boolean))].sort()
+      : [];
+    const author = trim(next.author);
+    const message = trim(next.message);
+    const path = trim(next.path);
+    return author || message || path || refs.length
+      ? { author, message, path, refs: refs.length ? refs : null }
       : null;
   }
 
   function sendFilter(next) {
+    const normalized = normalizeSent(next);
+    // An identical re-send is a host no-op (no echo, no new page): hiding
+    // the count optimistically here would blank it until the next scroll.
+    // Only a real change hides it — the next graphPage re-shows it.
+    const changed = !sameFilter(normalized, filter);
     lastSent = next;
     // Optimistic mirror: the input's own conditions apply immediately,
     // so a condition-type switch before the echo lands composes onto
     // what was just committed instead of dropping it.
-    filter = normalizeSent(next);
+    filter = normalized;
     renderFilterChips();
-    filterCount.hidden = true; // re-shown by the next graphPage
+    if (changed) filterCount.hidden = true;
     vscode.postMessage({ type: 'setFilter', filter: next });
   }
 
@@ -499,14 +514,20 @@ import { formatTime, shortSha } from './util.js';
    *  safety cap. Hidden for unfiltered views (total_approx is an
    *  estimate there — a precise-looking count would lie). */
   function updateFilterCount(page) {
-    if (!filter) {
+    // Decide from the filter the page was BUILT under (listFilter), not
+    // the live optimistic mirror: a predicate typed while this page was
+    // in flight must not relabel a windowed lower bound as an exact count
+    // (or stamp "≥" onto an exact total). While the two differ a new query
+    // is in flight — defer; its page re-shows the count.
+    if (!listFilter || !sameFilter(filter, listFilter)) {
       filterCount.hidden = true;
       return;
     }
     // A branch-only scope stays on the engine's windowed walk, so its
     // total is a lower bound exactly like the unfiltered graph's — show
     // "≥ N" rather than a precise-looking count that would lie.
-    const lowerBound = page.truncated || !(filter.author || filter.message || filter.path);
+    const lowerBound =
+      page.truncated || !(listFilter.author || listFilter.message || listFilter.path);
     filterCount.hidden = false;
     filterCount.textContent = `${lowerBound ? '\u2265 ' : ''}${total} commit${total === 1 ? '' : 's'}`;
     filterCount.title = page.truncated
@@ -581,8 +602,17 @@ import { formatTime, shortSha } from './util.js';
 
   /** Rebuilds the checkbox list from branchRefs + the search text. Checked
    *  state comes from the authoritative filter, so an echo from another
-   *  surface (palette, reloaded webview) resyncs the open menu too. */
-  function renderBranchList() {
+   *  surface (palette, reloaded webview) resyncs the open menu too.
+   *  `preservePosition` (background refs push): keep the focused checkbox
+   *  and the scroll offset — clearing the list otherwise drops focus to
+   *  body (Tab restarts at the document top) and clamps scrollTop to 0. */
+  function renderBranchList(preservePosition = false) {
+    const active = document.activeElement;
+    const focusedName =
+      preservePosition && active instanceof HTMLInputElement && branchList.contains(active)
+        ? active.dataset.name
+        : null;
+    const scrollTop = preservePosition ? branchList.scrollTop : 0;
     const needle = branchSearch.value.trim().toLowerCase();
     const selected = (filter && filter.refs) || [];
     const matches = branchRefs.filter((ref) => ref.name.toLowerCase().includes(needle));
@@ -592,6 +622,7 @@ import { formatTime, shortSha } from './util.js';
       empty.id = 'branch-empty';
       empty.textContent = branchRefs.length ? 'No matching branch' : 'No branches';
       branchList.appendChild(empty);
+      branchList.scrollTop = scrollTop;
       return;
     }
     let group = '';
@@ -632,6 +663,11 @@ import { formatTime, shortSha } from './util.js';
       item.appendChild(box);
       item.appendChild(name);
       branchList.appendChild(item);
+    }
+    branchList.scrollTop = scrollTop;
+    if (focusedName) {
+      const box = branchList.querySelector(`input[data-name="${CSS.escape(focusedName)}"]`);
+      if (box) box.focus();
     }
   }
 
@@ -674,6 +710,8 @@ import { formatTime, shortSha } from './util.js';
   branchAll.addEventListener('click', () => {
     sendRefs(null);
     setBranchMenuOpen(false);
+    // Hiding the focused button drops focus to body; mirror Escape.
+    branchFilterBtn.focus();
   });
   // Click-away and Escape close the menu (the graph rows below must stay
   // clickable — the menu is an overlay, not a modal).
@@ -1307,7 +1345,7 @@ import { formatTime, shortSha } from './util.js';
     const alive = selected.filter((path) => branchRefs.some((ref) => ref.path === path));
     if (alive.length !== selected.length) sendRefs(alive);
     else updateBranchFilterLabel();
-    if (!branchMenu.hidden) renderBranchList(); // the option space moved
+    if (!branchMenu.hidden) renderBranchList(true); // the option space moved
     // Force re-fill of already-rendered rows so tags appear without a scroll.
     refillRows();
   }

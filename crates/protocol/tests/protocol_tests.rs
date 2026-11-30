@@ -210,7 +210,9 @@ fn graph_filter_normalized_and_validated() {
 
 #[test]
 fn graph_filter_refs_scope_normalizes_and_validates() {
-    // Trim, drop empties, de-duplicate (order preserved).
+    // Trim, drop empties, de-duplicate, SORT: the memo key is
+    // order-sensitive, so the same set in any arrival order must normalize
+    // identically (webview click order vs palette alphabetical order).
     let f = GraphFilter {
         refs: Some(vec![
             " main ".into(),
@@ -225,6 +227,12 @@ fn graph_filter_refs_scope_normalizes_and_validates() {
         f.refs,
         Some(vec!["main".to_string(), "origin/main".to_string()])
     );
+    let reversed = GraphFilter {
+        refs: Some(vec!["origin/main".into(), "main".into()]),
+        ..Default::default()
+    }
+    .normalized();
+    assert_eq!(reversed, f);
     // A refs-only filter is a filter (it scopes the walk) but carries no
     // predicate, so the read stays on the windowed path.
     assert!(!f.is_empty());
@@ -261,6 +269,18 @@ fn graph_filter_refs_scope_normalizes_and_validates() {
         .unwrap_err();
         assert_eq!(err.code, BambooError::INVALID_ARGUMENT);
     }
+    // Exactly MAX_FILTER_REFS entries is VALID — the branch dropdown can
+    // routinely produce a full-cap selection, so an off-by-one (`>` → `>=`)
+    // must go red here.
+    let at_cap: Vec<String> = (0..bamboo_protocol::MAX_FILTER_REFS)
+        .map(|i| format!("b{i}"))
+        .collect();
+    assert!(resolve_filter(Some(GraphFilter {
+        refs: Some(at_cap),
+        ..Default::default()
+    }))
+    .unwrap()
+    .is_some());
     // Empty names are normalized away by the parse layer; validation
     // itself still rejects them (it guards non-normalized callers).
     assert!(validate_graph_filter(&GraphFilter {
