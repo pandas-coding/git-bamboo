@@ -27,9 +27,9 @@ use tracing::{info, warn};
 use crate::gix_read::{anchored_start, assign_lanes, resolve_commit_metas, rev_walk_newest_first};
 use crate::session::Session;
 
-/// How many distinct filters keep their materialized view per (epoch,
-/// tips) generation. Beyond that the least recently used view is evicted
-/// — a user flailing on the filter box must not grow session memory.
+/// How many distinct filters keep their materialized view per epoch.
+/// Beyond that the least recently used view is evicted — a user flailing
+/// on the filter box must not grow session memory.
 const MAX_MEMOIZED_VIEWS: usize = 8;
 
 /// Deadline clock checks happen every this-many commits for the
@@ -84,46 +84,51 @@ struct FilteredView {
 /// Memoized filtered views hung on the session, keyed by (filter,
 /// limits) — a view built under injected test caps can never be served
 /// to a default-limits call as if complete. In memory (not redb): the
-/// view is derived, rebuildable data, and per-session by nature. All
-/// views share one (epoch, tips) generation, invalidated wholesale when
-/// the graph moves; within a generation eviction is LRU.
+/// view is derived, rebuildable data, and per-session by nature. An
+/// epoch bump (the graph moved) invalidates every view together; a scope
+/// change (different tips) invalidates only the affected key, so toggling
+/// branch scope keeps the other scopes' views warm. Eviction is LRU.
 #[derive(Debug)]
 pub struct FilteredViews {
     epoch: u64,
-    tips: Vec<gix::ObjectId>,
     /// LRU order: front = least recently used.
     order: VecDeque<(GraphFilter, FilterLimits)>,
-    views: HashMap<(GraphFilter, FilterLimits), Arc<FilteredView>>,
+    /// Each view remembers the tips it was built under, so a scope change
+    /// stales only that key rather than wiping every memoized view.
+    views: HashMap<(GraphFilter, FilterLimits), (Vec<gix::ObjectId>, Arc<FilteredView>)>,
 }
 
 impl FilteredViews {
-    /// An empty slot for the (epoch, tips) generation — the first
-    /// filtered request of a generation creates it.
+    /// An empty slot — the first filtered request of an epoch creates it.
     fn new() -> Self {
         Self {
             epoch: 0,
-            tips: Vec::new(),
             order: VecDeque::new(),
             views: HashMap::new(),
         }
     }
-    /// The memoized view for `key` under the CURRENT (epoch, tips)
-    /// generation — None when the generation moved (the slot is reset
-    /// wholesale: every memoized view is stale together) or the view is
-    /// not memoized. Touches the key (LRU) on a hit.
+    /// The memoized view for `key` at the current epoch — None when the
+    /// epoch moved (every view is stale together), the key's own tips
+    /// changed (its scope moved), or the view is not memoized. Touches the
+    /// key (LRU) on a hit.
     fn get(
         &mut self,
         key: &(GraphFilter, FilterLimits),
         current_epoch: u64,
         tips: &[gix::ObjectId],
     ) -> Option<Arc<FilteredView>> {
-        if self.epoch != current_epoch || self.tips != tips {
+        if self.epoch != current_epoch {
             self.order.clear();
             self.views.clear();
             self.epoch = current_epoch;
-            self.tips = tips.to_vec();
         }
-        let view = self.views.get(key)?.clone();
+        let (view_tips, view) = self.views.get(key)?;
+        if view_tips != tips {
+            // This key's scope moved without an epoch bump: stale. Leave
+            // the entry for `insert` to replace (keeps the LRU cap intact).
+            return None;
+        }
+        let view = view.clone();
         if let Some(pos) = self.order.iter().position(|k| k == key) {
             self.order.remove(pos);
             self.order.push_back(key.clone());
@@ -131,8 +136,8 @@ impl FilteredViews {
         Some(view)
     }
 
-    /// Memoize a freshly built view for the CURRENT generation. Evicts
-    /// the least recently used view when the slot is full.
+    /// Memoize a freshly built view for the current epoch. Evicts the
+    /// least recently used view when the slot is full.
     fn insert(
         &mut self,
         key: (GraphFilter, FilterLimits),
@@ -140,11 +145,10 @@ impl FilteredViews {
         current_epoch: u64,
         tips: &[gix::ObjectId],
     ) {
-        if self.epoch != current_epoch || self.tips != tips {
+        if self.epoch != current_epoch {
             self.order.clear();
             self.views.clear();
             self.epoch = current_epoch;
-            self.tips = tips.to_vec();
         }
         if !self.views.contains_key(&key) {
             while self.views.len() >= MAX_MEMOIZED_VIEWS {
@@ -160,7 +164,7 @@ impl FilteredViews {
             self.order.remove(pos);
         }
         self.order.push_back(key.clone());
-        self.views.insert(key, view);
+        self.views.insert(key, (tips.to_vec(), view));
     }
 }
 
@@ -538,4 +542,76 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
         && haystack
             .windows(needle.len())
             .any(|window| window == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oid(n: u64) -> gix::ObjectId {
+        gix::ObjectId::from_hex(format!("{n:040x}").as_bytes()).unwrap()
+    }
+
+    fn empty_view() -> Arc<FilteredView> {
+        Arc::new(FilteredView {
+            ids: Vec::new(),
+            lanes: Vec::new(),
+            truncated: false,
+        })
+    }
+
+    /// A predicate filter with a refs scope — the combination that reaches
+    /// the memo (refs-only scopes route to the unfiltered windowed read).
+    fn scoped(refs: &[&str]) -> (GraphFilter, FilterLimits) {
+        (
+            GraphFilter {
+                author: Some("alice".into()),
+                refs: Some(refs.iter().map(|s| s.to_string()).collect()),
+                ..Default::default()
+            },
+            FilterLimits::default(),
+        )
+    }
+
+    #[test]
+    fn scope_change_keeps_other_scopes_views_warm() {
+        let mut views = FilteredViews::new();
+        let key_a = scoped(&["refs/heads/a"]);
+        let key_b = scoped(&["refs/heads/b"]);
+        let tips_a = [oid(1)];
+        let tips_b = [oid(2)];
+
+        views.insert(key_a.clone(), empty_view(), 1, &tips_a);
+        views.insert(key_b.clone(), empty_view(), 1, &tips_b);
+
+        // Toggling branch scope (different tips) must not evict the other
+        // scope's view — the pre-fix memo wiped every view on any tips change.
+        assert!(views.get(&key_a, 1, &tips_a).is_some());
+        assert!(views.get(&key_b, 1, &tips_b).is_some());
+    }
+
+    #[test]
+    fn epoch_bump_invalidates_every_view() {
+        let mut views = FilteredViews::new();
+        let key_a = scoped(&["refs/heads/a"]);
+        let key_b = scoped(&["refs/heads/b"]);
+        views.insert(key_a.clone(), empty_view(), 1, &[oid(1)]);
+        views.insert(key_b.clone(), empty_view(), 1, &[oid(2)]);
+
+        // The graph moved: every memoized view is stale together.
+        assert!(views.get(&key_a, 2, &[oid(1)]).is_none());
+        assert!(views.get(&key_b, 2, &[oid(2)]).is_none());
+    }
+
+    #[test]
+    fn same_key_with_moved_tips_is_stale_until_rebuilt() {
+        let mut views = FilteredViews::new();
+        let key = scoped(&["refs/heads/a"]);
+        views.insert(key.clone(), empty_view(), 1, &[oid(1)]);
+
+        // Same key, tips moved without an epoch bump: stale, must rebuild.
+        assert!(views.get(&key, 1, &[oid(2)]).is_none());
+        views.insert(key.clone(), empty_view(), 1, &[oid(2)]);
+        assert!(views.get(&key, 1, &[oid(2)]).is_some());
+    }
 }

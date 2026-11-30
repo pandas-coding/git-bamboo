@@ -240,7 +240,10 @@ import { formatTime, shortSha } from './util.js';
 
   /** Shows the checked-out branch (or the short sha when detached). */
   function updateBranchPill(branch, sha) {
-    branchPillName.textContent = branch || shortSha(sha);
+    // '(detached)' is the last-resort label: a detached HEAD whose commit
+    // fails to resolve (corrupt/shallow repo) reports an empty sha, and a
+    // blank pill would leave the toolbar looking broken.
+    branchPillName.textContent = branch || shortSha(sha) || '(detached)';
     branchPill.title = branch ? `On branch ${branch} — click to switch` : 'Detached HEAD — click to switch branch';
     branchPill.setAttribute('aria-label', branchPill.title);
     branchPill.hidden = false;
@@ -292,6 +295,12 @@ import { formatTime, shortSha } from './util.js';
       (a ? a.path : null) === (b ? b.path : null) &&
       sameRefs(a, b)
     );
+  }
+
+  /** A filter with its refs scope dropped, leaving only the text
+   *  conditions (author/message/path) the input box actually edits. */
+  function withoutRefs(f) {
+    return f ? { author: f.author, message: f.message, path: f.path, refs: null } : null;
   }
 
   /** Normalize a payload this webview is about to send the way the host
@@ -495,7 +504,13 @@ import { formatTime, shortSha } from './util.js';
   function applyFilterState(payload) {
     const parsed = parseFilterState(payload);
     if (parsed === undefined) return;
-    const ours = sameFilter(parsed, normalizeSent(lastSent));
+    // Recognize our own echo by the TEXT conditions only: the input box
+    // edits author/message/path, never refs. A refs-only change — the
+    // applyRefs auto-prune, the branch menu, or the palette's Branches
+    // picker — overwrites lastSent but must not masquerade as an external
+    // edit and clobber in-progress typing (the auto-prune can land between
+    // our send and its echo).
+    const ours = sameFilter(withoutRefs(parsed), withoutRefs(normalizeSent(lastSent)));
     filter = parsed;
     if (!ours) {
       clearTimeout(filterTimer);
